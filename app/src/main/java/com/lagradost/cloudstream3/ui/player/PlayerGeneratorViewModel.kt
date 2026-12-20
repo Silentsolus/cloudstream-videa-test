@@ -6,6 +6,7 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.extractors.VideaWatchPageHandoff
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.launchSafe
 import com.lagradost.cloudstream3.mvvm.logError
@@ -28,6 +29,7 @@ import kotlinx.collections.immutable.toPersistentSet
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.annotations.Contract
 import java.util.concurrent.ConcurrentHashMap
 
@@ -60,6 +62,7 @@ data class VideoState(
     val loading: Resource<Unit> = Resource.Loading(),
     val generatorState: GeneratorState? = null,
     val instance: Int,
+    val videaWatchPage: String? = null,
 ) {
     /**
      * This acts as a local cache for sorted links that are not copied over by the copy constructor.
@@ -404,26 +407,36 @@ class PlayerGeneratorViewModel : ViewModel() {
             )
         }
 
+        val requestInstance = state.instance
         currentJob = viewModelScope.launchSafe {
-            // Load more data
+            // Only this playback generation can receive a browser fallback.
+            val handoff = VideaWatchPageHandoff { page ->
+                if (isActive) modifyState {
+                    if (instance == requestInstance && videaWatchPage == null)
+                        copy(videaWatchPage = page)
+                    else this
+                }
+            }
             val loadingState = safeApiCall {
-                generator?.generateLinks(
-                    sourceTypes = sourceTypes,
-                    clearCache = forceClearCache,
-                    callback = { link ->
-                        if (isActive)
-                            modifyState {
-                                add(link)
-                            }
-                    },
-                    isCasting = false,
-                    offset = index,
-                    subtitleCallback = { link ->
-                        if (isActive && isValidSubtitle(link))
-                            modifyState {
-                                add(link)
-                            }
-                    })
+                withContext(handoff) {
+                    generator?.generateLinks(
+                        sourceTypes = sourceTypes,
+                        clearCache = forceClearCache,
+                        callback = { link ->
+                            if (isActive)
+                                modifyState {
+                                    add(link)
+                                }
+                        },
+                        isCasting = false,
+                        offset = index,
+                        subtitleCallback = { link ->
+                            if (isActive && isValidSubtitle(link))
+                                modifyState {
+                                    add(link)
+                                }
+                        })
+                }
                 Unit
             }
 

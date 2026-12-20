@@ -1587,8 +1587,34 @@ class GeneratorPlayer : FullScreenPlayer() {
         super.playerError(exception)
     }
 
+    private var videaHandoffPromptInstance: Int? = null
+
     private fun noLinksFound() {
         viewModel.forceClearCache = true
+        val state = viewModel.state
+        // Do not interrupt working sources or open external pages while preloading.
+        if (videaHandoffPromptInstance == state.instance) return
+        val watchPage = state.videaWatchPage
+        if (state.links.isEmpty() && watchPage != null) {
+            val ctx = context
+            if (ctx != null) {
+                videaHandoffPromptInstance = state.instance
+                viewModel.modifyState { copy(videaWatchPage = null) }
+                android.app.AlertDialog.Builder(ctx)
+                    .setTitle("Watch on Videa")
+                    .setMessage("This video can only be viewed on the Videa website. Open the official watch page in your browser?")
+                    .setPositiveButton("Open on Videa") { _, _ ->
+                        CloudStreamApp.openBrowser(watchPage)
+                        activity?.popCurrentPage()
+                    }
+                    .setNegativeButton(android.R.string.cancel) { _, _ ->
+                        activity?.popCurrentPage()
+                    }
+                    .setOnCancelListener { activity?.popCurrentPage() }
+                    .show()
+                return
+            }
+        }
         val hiddenLinks = viewModel.state.sortLinks(currentQualityProfile).count { !it.shouldUseLink }
 
         context?.let { ctx ->

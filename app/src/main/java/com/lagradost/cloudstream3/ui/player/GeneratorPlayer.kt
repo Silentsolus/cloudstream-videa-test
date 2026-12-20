@@ -82,7 +82,6 @@ import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSub
 import com.lagradost.cloudstream3.ui.player.source_priority.LinkSource
 import com.lagradost.cloudstream3.ui.player.source_priority.ProfileSettings
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper
-import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper.getLinkPriority
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityProfileDialog
 import com.lagradost.cloudstream3.ui.result.ACTION_CLICK_DEFAULT
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
@@ -1588,8 +1587,17 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     private var videaHandoffPromptInstance: Int? = null
+    private var videaHandoffDialog: Dialog? = null
+
+    private fun dismissVideaHandoffPrompt() {
+        videaHandoffDialog?.dismissSafe()
+        videaHandoffDialog = null
+        videaHandoffPromptInstance = null
+    }
 
     private fun noLinksFound() {
+        val promptView = view ?: return
+        if (!isAdded) return
         viewModel.forceClearCache = true
         val state = viewModel.state
         // Do not interrupt working sources or open external pages while preloading.
@@ -1599,18 +1607,32 @@ class GeneratorPlayer : FullScreenPlayer() {
             val ctx = context
             if (ctx != null) {
                 videaHandoffPromptInstance = state.instance
-                viewModel.modifyState { copy(videaWatchPage = null) }
-                android.app.AlertDialog.Builder(ctx)
+                // Retain the page until a user choice; view recreation simply dismisses the dialog.
+                fun finishHandoff(open: Boolean) {
+                    val current = viewModel.state
+                    if (view !== promptView || !isAdded || current.instance != state.instance ||
+                        isPlayerActive.get()
+                    ) return
+                    if (current.sortLinks(currentQualityProfile).any { it.shouldUseLink }) {
+                        startPlayer()
+                        return
+                    }
+                    viewModel.modifyState {
+                        if (instance == state.instance) copy(videaWatchPage = null) else this
+                    }
+                    if (open) CloudStreamApp.openBrowser(watchPage)
+                    activity?.popCurrentPage()
+                }
+                videaHandoffDialog = android.app.AlertDialog.Builder(ctx)
                     .setTitle("Watch on Videa")
                     .setMessage("This video can only be viewed on the Videa website. Open the official watch page in your browser?")
                     .setPositiveButton("Open on Videa") { _, _ ->
-                        CloudStreamApp.openBrowser(watchPage)
-                        activity?.popCurrentPage()
+                        finishHandoff(true)
                     }
                     .setNegativeButton(android.R.string.cancel) { _, _ ->
-                        activity?.popCurrentPage()
+                        finishHandoff(false)
                     }
-                    .setOnCancelListener { activity?.popCurrentPage() }
+                    .setOnCancelListener { finishHandoff(false) }
                     .show()
                 return
             }
@@ -1651,6 +1673,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (!isPlayerActive.compareAndSet(false, true)) {
             return
         }
+        dismissVideaHandoffPrompt()
         loadLink(firstAvailableLink, false)
         showPlayerMetadata()
     }
@@ -1738,6 +1761,11 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
 
         loadLink(nextLink.link, true)
+    }
+
+    override fun onDestroyView() {
+        dismissVideaHandoffPrompt()
+        super.onDestroyView()
     }
 
     override fun onDestroy() {
@@ -2238,6 +2266,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     @MainThread
     fun releasePlayer() {
+        dismissVideaHandoffPrompt()
         player.release()
         currentSelectedSubtitles = null
         currentSelectedLink = null
@@ -2405,10 +2434,11 @@ class GeneratorPlayer : FullScreenPlayer() {
             }
 
             safe {
-                if (!isPlayerActive.get() && viewModel.state.links.any { link ->
-                        getLinkPriority(currentQualityProfile, link.first) >=
-                                QualityDataHelper.AUTO_SKIP_PRIORITY
-                    }
+                if (!isPlayerActive.get() &&
+                    (videaHandoffDialog?.isShowing == true && usableLinks > 0 ||
+                        sortedLinks.any { link ->
+                            link.shouldUseLink && link.priority >= QualityDataHelper.AUTO_SKIP_PRIORITY
+                        })
                 ) {
                     startPlayer()
                 }

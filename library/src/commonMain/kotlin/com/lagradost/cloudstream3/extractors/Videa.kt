@@ -3,7 +3,7 @@ package com.lagradost.cloudstream3.extractors
 
 import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.parser.Parser
-import com.fleeksoft.ksoup.nodes.Document
+import com.fleeksoft.ksoup.nodes.Element
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.APIHolder.unixTime
 import com.lagradost.cloudstream3.app
@@ -90,6 +90,9 @@ class Videa : ExtractorApi() {
     override val requiresReferer = false
 
     private val videaSecret = "xHb0ZvME5q8CBcoQi6AngerDu3FGO9fkUlwPmLVY_RTzj2hJIS4NasXWKy1td7p"
+
+    private val denial = Regex("""=\s*["']noembed["']""", RegexOption.IGNORE_CASE)
+    private val watchPage = Regex("""https://(?:www\.)?videa\.hu/videok/[^\s<>"'\\]+""")
 
     override suspend fun getUrl(
         url: String,
@@ -233,12 +236,9 @@ class Videa : ExtractorApi() {
      * Only expose a server-provided official watch page from an explicit noembed error.
      * No redirect is fetched, decoded again, or returned as an ExtractorLink.
      */
-    private suspend fun offerOfficialWatchPage(document: Document) {
+    private suspend fun offerOfficialWatchPage(deniedErrors: List<Element>) {
         val handoff = coroutineContext[VideaWatchPageHandoff] ?: return
-        val denial = Regex("""=\s*["']noembed["']""", RegexOption.IGNORE_CASE)
-        val watchPage = Regex("""https://(?:www\.)?videa\.hu/videok/[^\s<>"'\\]+""")
-        for (error in document.getElementsByTag("error")) {
-            if (!denial.containsMatchIn(error.outerHtml().substringBefore('>'))) continue
+        for (error in deniedErrors) {
             val candidates = listOf(error.text(), error.attr("href"), error.attr("url")) +
                     error.getElementsByTag("a").map { it.attr("href") }
             val page = candidates.asSequence().map { it.trim() }.firstOrNull {
@@ -270,10 +270,12 @@ class Videa : ExtractorApi() {
         }
 
         val errors = document.getElementsByTag("error")
-        val explicitDenial = Regex("""=\s*["']noembed["']""", RegexOption.IGNORE_CASE)
-        if (errors.any { explicitDenial.containsMatchIn(it.outerHtml().substringBefore('>')) }) {
+        val deniedErrors = errors.filter {
+            denial.containsMatchIn(it.outerHtml().substringBefore('>'))
+        }
+        if (deniedErrors.isNotEmpty()) {
             Log.i(name, "Embedding restricted")
-            offerOfficialWatchPage(document)
+            offerOfficialWatchPage(deniedErrors)
             return
         }
         // Continue to fail closed if an unrecognized restriction marker is present.

@@ -331,6 +331,12 @@ class Videa : ExtractorApi() {
             } ?: return null
 
             if (response.code !in 200..299) return null
+            
+            if (response.size?.let { it > 5_000_000 } == true) {
+                Log.i(name, "Watch page response exceeded size limit")
+                response.body.close()
+                return null
+            }
 
             val html = response.text
             
@@ -352,10 +358,12 @@ class Videa : ExtractorApi() {
             if (scriptMatch != null) {
                 return scriptMatch.groupValues[1]
             }
-            
+
             null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.i(name, "Failed to extract F-code from watch page: ${e.message}")
+            Log.i(name, "Failed to extract F-code from watch page")
             null
         }
     }
@@ -415,8 +423,10 @@ class Videa : ExtractorApi() {
                             return
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Log.i(name, "F-helper resolution failed: ${e.message}")
+                    Log.i(name, "F-helper resolution failed")
                 }
             }
             return

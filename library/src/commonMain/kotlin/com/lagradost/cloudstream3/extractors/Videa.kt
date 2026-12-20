@@ -345,6 +345,35 @@ class Videa : ExtractorApi() {
         if (deniedErrors.isNotEmpty()) {
             Log.i(name, "Embedding restricted")
             offerOfficialWatchPage(deniedErrors)
+            
+            // Extract F-code from error attributes and try F-helper as fallback
+            val fcode = deniedErrors.firstNotNullOfOrNull { error ->
+                error.attr("fcode").takeIf { it.isNotEmpty() } 
+                    ?: error.attr("f").takeIf { it.isNotEmpty() }
+            }
+            
+            if (!fcode.isNullOrEmpty()) {
+                Log.i(name, "Attempting to resolve with F-helper")
+                try {
+                    val videoData = extractVideaFCodeStreams(fcode)
+                    if (videoData != null) {
+                        Log.i(name, "F-helper resolved ${videoData.sources.size} sources")
+                        for (source in videoData.sources) {
+                            callback(
+                                newExtractorLink(
+                                    name, "${source.name} - $name", source.url, ExtractorLinkType.VIDEO
+                                ) {
+                                    this.quality = source.height
+                                    this.referer = mainUrl
+                                }
+                            )
+                        }
+                        return
+                    }
+                } catch (e: Exception) {
+                    Log.i(name, "F-helper resolution failed: ${e.message}")
+                }
+            }
             return
         }
 

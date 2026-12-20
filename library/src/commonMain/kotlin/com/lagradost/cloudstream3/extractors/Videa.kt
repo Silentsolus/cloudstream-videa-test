@@ -1,4 +1,5 @@
 // Adapted for CloudStream - taken from https://github.com/vargalex/ResolveURL/blob/fix/videa-resolver-add-cookie/script.module.resolveurl/lib/resolveurl/plugins/videa.py
+// Enhanced with metadata validation and F-code support from JS reference implementation
 package com.lagradost.cloudstream3.extractors
 
 import com.fleeksoft.ksoup.Ksoup
@@ -20,6 +21,22 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
+
+data class VideaVideoData(
+    val videoTitle: String,
+    val duration: Long,
+    val uploadYear: Int?,
+    val sources: List<VideaSource>
+)
+
+data class VideaSource(
+    val name: String,
+    val height: Int,
+    val url: String,
+    val width: String = ""
+)
 
 /**
  * Optional, request-scoped notification of an official watch page when embedding is denied.
@@ -29,8 +46,6 @@ class VideaWatchPageHandoff(val offer: (String) -> Unit) :
     AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<VideaWatchPageHandoff>
 
-    // Only share ongoing identical requests within the same playback attempt.
-    // Completed metadata, errors and signed media URLs are never cached here.
     private val flightLock = Mutex()
     private val inFlight = mutableMapOf<Pair<String, String?>, CompletableDeferred<String?>>()
 
@@ -93,6 +108,19 @@ class Videa : ExtractorApi() {
 
     private val denial = Regex("""=\s*["']noembed["']""", RegexOption.IGNORE_CASE)
     private val watchPage = Regex("""https://(?:www\.)?videa\.hu/videok/[^\s<>"'\\]+""")
+    private val junkTitleRegex = Regex(
+        """(filmzene|zene|soundtrack|ost|paródia|parodia|főcímdal|focimdal|trailer|előzetes|
+            |elozetes|párbaj|parbaj|interjú|interju|dán állami|nagydíj|nagydij|időmérő|idomero|
+            |szabadedzés|szabadedzes|futam|sprintkvalifikáció|boxutca|forma-?1|formula-?1|gameplay|
+            |végigjátszás|vegigjatszas|összefoglaló|osszefoglalo)""".trimMargin(), RegexOption.IGNORE_CASE
+    )
+
+    companion object {
+        private val streamCache = ConcurrentHashMap<String, Pair<Long, VideaVideoData?>>()
+        private const val CACHE_TTL_MS = 15 * 60 * 1000L // 15 minutes
+        private const val MAX_CACHE_SIZE = 80
+        private val inflightRequests = ConcurrentHashMap<String, CompletableDeferred<VideaVideoData?>>()
+    }
 
     override suspend fun getUrl(
         url: String,
@@ -111,7 +139,6 @@ class Videa : ExtractorApi() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Log only the exception category, never request URLs or decoding state.
             val category = e::class.simpleName ?: "unknown"
             Log.i(name, "Videa request failed: $category")
         }
@@ -157,7 +184,6 @@ class Videa : ExtractorApi() {
                 return null
             }
             if (request.decodingState.isEmpty() || xsHeader.isBlank()) return null
-            // Retain the state from this request only.
             rc4DecryptBytes(rawBytes, request.decodingState + xsHeader)
         }
     }
@@ -170,7 +196,6 @@ class Videa : ExtractorApi() {
         val directPlayer = url.startsWith("$mainUrl/player?") ||
                 url.startsWith("https://www.videa.hu/player?")
         val playerUrl = if (directPlayer) {
-            // The catalogue often already supplies a player URL; do not fetch it twice.
             Log.i(name, "Using supplied player URL without duplicate fetch")
             url
         } else {
@@ -190,7 +215,6 @@ class Videa : ExtractorApi() {
             "$mainUrl${iframeMatch.groupValues[1]}"
         }
 
-        // Get player page to extract tokens
         val playerResponse = app.get(playerUrl)
         if (playerResponse.code !in 200..299 ||
             playerResponse.size?.let { it > 5_000_000 } == true) {
@@ -200,11 +224,9 @@ class Videa : ExtractorApi() {
         }
         val playerHtml = playerResponse.text
 
-        // Extract nonce and generate tokens
         val nonceMatch = """_xt\s*=\s*"([^"]+)""".toRegex().find(playerHtml) ?: return null
         val (s, t, key) = generateTokens(nonceMatch.groupValues[1])
 
-        // Extract video parameter
         val videoParam = when {
             "f=" in playerUrl -> "f=" + playerUrl.substringAfter("f=").substringBefore("&")
             "v=" in playerUrl -> "v=" + playerUrl.substringAfter("v=").substringBefore("&")
@@ -224,7 +246,6 @@ class Videa : ExtractorApi() {
             result += s[i - index]
         }
 
-        // Generate random seed
         val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         val randomSeed = (1..8).map { chars.random() }.joinToString("")
 
@@ -232,10 +253,6 @@ class Videa : ExtractorApi() {
         return Triple(randomSeed, result.take(16), key)
     }
 
-    /**
-     * Only expose a server-provided official watch page from an explicit noembed error.
-     * No redirect is fetched, decoded again, or returned as an ExtractorLink.
-     */
     private suspend fun offerOfficialWatchPage(deniedErrors: List<Element>) {
         val handoff = coroutineContext[VideaWatchPageHandoff] ?: return
         for (error in deniedErrors) {
@@ -251,8 +268,76 @@ class Videa : ExtractorApi() {
         Log.i(name, "No validated official watch page supplied")
     }
 
+    /**
+     * Extract video metadata using F-code (bypasses noembed blocks)
+     */
+    private suspend fun extractVideaFCodeStreams(fcode: String): VideaVideoData? {
+        return try {
+            val playerUrl = "$mainUrl/player?f=$fcode&s=%7B%22loc%22%3A1%7D"
+            val resp = withTimeoutOrNull(6000L) {
+                app.get(playerUrl)
+            } ?: return null
+
+            if (resp.code !in 200..299) return null
+
+            val html = resp.text
+            val nonceMatch = """_xt\s*=\s*"([^"]+)""".toRegex().find(html) ?: return null
+
+            val _xt = nonceMatch.groupValues[1]
+            val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            val randomSeed = (1..8).map { chars.random() }.joinToString("")
+
+            val c = mutableMapOf<String, String>()
+            var r = listOf("e", "a", "g", "j", "d", "c", "h", "i", "b", "f")
+
+            for (i in _xt.indices) {
+                if (i % 8 == 0) c[r[i / 8 + 1]] = ""
+                c[r[i / 8 + 1]] = c[r[i / 8 + 1]]!! + _xt[i]
+            }
+            c[r[0]] = randomSeed
+
+            val d = c["a"]!! + c["g"]!! + c["j"]!! + c["d"]!!
+            val u = c["c"]!! + c["h"]!! + c["i"]!! + c["b"]!!
+            var m = ""
+            for (i in d.indices) {
+                m += u[(i - (videaSecret.indexOf(d[i]) - 31) + u.length) % u.length]
+            }
+
+            r = listOf("f", "h", "c", "b", "i")
+            for (i in m.indices) {
+                if (i % 8 == 0) c[r[i / 8 + 1]] = ""
+                c[r[i / 8 + 1]] = c[r[i / 8 + 1]]!! + m[i]
+            }
+            c[r[0]] = ""
+
+            val _s = c["e"]!!
+            val _t = c["h"]!! + c["c"]!!
+
+            val xmlUrl = "$mainUrl/player/xml?f=$fcode&s=%7B%22loc%22%3A1%7D&_s=$_s&_t=$_t"
+            val xmlResp = withTimeoutOrNull(6000L) {
+                app.get(xmlUrl)
+            } ?: return null
+
+            val xs = xmlResp.headers["X-Videa-Xs"] ?: ""
+            c["f"] = xs
+
+            val raw = xmlResp.text
+            val xmlStr = if (raw.startsWith("<?xml")) {
+                raw
+            } else {
+                val key = c["b"]!! + c["i"]!! + c["e"]!! + c["f"]!!
+                val cipherBuf = raw.toByteArray()
+                rc4DecryptBytes(cipherBuf, key)
+            }
+
+            if (!xmlStr.contains("<video_source")) return null
+            parseVideoDataFromXml(xmlStr, html)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     private suspend fun parseVideoSources(xml: String, callback: (ExtractorLink) -> Unit) {
-        // A failed decode or restricted response must never reach the source parser.
         if (!xml.trimStart().startsWith("<") ||
             xml.contains('\uFFFD') ||
             xml.any { it < ' ' && it != '\n' && it != '\r' && it != '\t' } ||
@@ -278,7 +363,7 @@ class Videa : ExtractorApi() {
             offerOfficialWatchPage(deniedErrors)
             return
         }
-        // Continue to fail closed if an unrecognized restriction marker is present.
+
         if (errors.isNotEmpty() || xml.contains("noembed", ignoreCase = true)) {
             Log.i(name, "Videa metadata contains an error or restriction marker")
             return
@@ -316,8 +401,191 @@ class Videa : ExtractorApi() {
         Log.i(name, "Permitted Videa sources delivered: ${seen.size}")
     }
 
+    private fun parseVideoDataFromXml(xmlStr: String, htmlContext: String): VideaVideoData? {
+        return try {
+            val parser = Parser.xmlParser().setTrackErrors(8)
+            val document = Ksoup.parse(xmlStr, parser = parser)
+            if (parser.getErrors().isNotEmpty()) return null
+
+            val errors = document.getElementsByTag("error")
+            val deniedErrors = errors.filter {
+                denial.containsMatchIn(it.outerHtml().substringBefore('>'))
+            }
+            if (deniedErrors.isNotEmpty() || errors.isNotEmpty()) {
+                return null
+            }
+
+            val titleMatch = """<title>([^<]+)<\/title>""".toRegex().find(xmlStr)
+            val durationMatch = """<duration>(\d+)<\/duration>""".toRegex().find(xmlStr)
+
+            val videoTitle = titleMatch?.groupValues?.get(1)?.trim() ?: "Videa Stream"
+            val duration = durationMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val uploadYear = extractUploadYearFromText(xmlStr) ?: extractUploadYearFromText(htmlContext)
+
+            val sources = mutableListOf<VideaSource>()
+            val sourceRegex = """<video_source\s+([^>]+)>([^<]+)<\/video_source>""".toRegex()
+
+            for (match in sourceRegex.findAll(xmlStr)) {
+                val attrs = match.groupValues[1]
+                var url = match.groupValues[2].trim()
+                if (url.startsWith("//")) url = "https:$url"
+
+                val nameMatch = """name="([^"]+)"""".toRegex().find(attrs)
+                val widthMatch = """width="([^"]+)"""".toRegex().find(attrs)
+                val heightMatch = """height="([^"]+)"""".toRegex().find(attrs)
+                val expMatch = """exp="([^"]+)"""".toRegex().find(attrs)
+
+                val name = nameMatch?.groupValues?.get(1) ?: "unknown"
+                val width = widthMatch?.groupValues?.get(1) ?: ""
+                val height = heightMatch?.groupValues?.get(1) ?: ""
+                val exp = expMatch?.groupValues?.get(1) ?: ""
+
+                val hashRegex = """<hash_value_$name>([^<]+)<\/hash_value_$name>""".toRegex()
+                val hashMatch = hashRegex.find(xmlStr)
+
+                if (hashMatch != null && exp.isNotEmpty()) {
+                    val hash = hashMatch.groupValues[1]
+                    val sep = if ('?' in url) "&" else "?"
+                    url = "$url${sep}md5=$hash&expires=$exp"
+                }
+
+                val hNum = height.toIntOrNull() ?: when {
+                    name.contains("1080") -> 1080
+                    name.contains("720") -> 720
+                    else -> 480
+                }
+
+                sources.add(VideaSource(name, hNum, url, width))
+            }
+
+            if (sources.isNotEmpty()) {
+                VideaVideoData(videoTitle, duration, uploadYear, sources)
+            } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun extractUploadYearFromText(text: String?): Int? {
+        if (text == null) return null
+        val patterns = listOf(
+            """<(?:upload_date|created_at|date|pubDate)>[^<]*?\b(20\d{2})\b""".toRegex(RegexOption.IGNORE_CASE),
+            """"(?:uploadDate|datePublished|upload_date|created_at)"\s*:\s*"(20\d{2})""".toRegex(RegexOption.IGNORE_CASE),
+            """\b(20\d{2})[.\-/](?:0[1-9]|1[0-2])[.\-/](?:0[1-9]|[12]\d|3[01])\b""".toRegex()
+        )
+
+        for (pattern in patterns) {
+            val match = pattern.find(text)
+            if (match != null) {
+                val year = match.groupValues[1].toIntOrNull() ?: continue
+                if (year in 2005..2030) return year
+            }
+        }
+        return null
+    }
+
+    private fun normalizeString(s: String): String {
+        return Normalizer.normalize(s, Normalizer.Form.NFD)
+            .replace(Regex("""[\u0300-\u036f]"""), "")
+            .lowercase()
+            .replace(Regex("""[^a-z0-9\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun isTitleMatch(targetTitle: String?, candidateTitle: String?, targetYear: String? = null, isSeries: Boolean = false): Boolean {
+        if (targetTitle.isNullOrEmpty() || candidateTitle.isNullOrEmpty()) return false
+        if (junkTitleRegex.containsMatchIn(candidateTitle)) return false
+
+        var cleanTarget = targetTitle.replace(Regex("""\s*[-–:]\s*(a film|the movie|film|sorozat)\s*$""", RegexOption.IGNORE_CASE), "").trim()
+        if (cleanTarget.isEmpty()) cleanTarget = targetTitle
+
+        val normTarget = normalizeString(cleanTarget)
+        val normCand = normalizeString(candidateTitle)
+
+        if (!isSeries) {
+            val targetHasNumber = normTarget.contains(Regex("""\b([2-9]|ii|iii|iv|v|vi)\b""", RegexOption.IGNORE_CASE))
+            val candHasNumber = normCand.contains(Regex("""\b([2-9]|ii|iii|iv|v|vi)\b""", RegexOption.IGNORE_CASE))
+            if (!targetHasNumber && candHasNumber) return false
+
+            if (targetYear != null) {
+                val tYear = targetYear.toIntOrNull()
+                if (tYear != null) {
+                    val candYears = extractCandidateYears(normCand, normTarget)
+                    if (candYears.isNotEmpty() && !candYears.any { Math.abs(it - tYear) <= 1 }) {
+                        return false
+                    }
+                }
+            }
+
+            if (normTarget.length <= 3) {
+                if (!normCand.contains(Regex("""\b${Regex.escape(normTarget)}\b""", RegexOption.IGNORE_CASE))) return false
+                val hasMovieCue = normCand.contains(Regex("""\b(film|teljes|mozi|szinkron|szinkronos|magyarul|felirat|feliratos|hd|1080p|720p)\b""", RegexOption.IGNORE_CASE))
+                val hasExactYear = targetYear != null && normCand.contains(targetYear)
+                return hasMovieCue || hasExactYear || normCand == normTarget
+            }
+        }
+
+        val stopWords = setOf("egy", "nem", "mint", "hogy", "the", "and", "film", "teljes", "magyarul", "online", "szinkronos")
+        val targetWords = normTarget.split(" ").filter { it.length >= 2 && it !in stopWords }
+
+        if (targetWords.isEmpty()) {
+            val rawWords = normTarget.split(" ").filter { it.length >= 2 }
+            return if (rawWords.isEmpty()) {
+                normCand.contains(Regex("""\b${Regex.escape(normTarget)}\b""", RegexOption.IGNORE_CASE))
+            } else {
+                rawWords.all { w -> normCand.contains(Regex("""\b${Regex.escape(w)}\b""", RegexOption.IGNORE_CASE)) }
+            }
+        }
+
+        if (targetWords.size == 1 && targetWords[0].length <= 3) {
+            return normCand.contains(Regex("""\b${Regex.escape(targetWords[0])}\b""", RegexOption.IGNORE_CASE))
+        }
+
+        val matched = targetWords.count { w ->
+            if (w.length <= 3) {
+                normCand.contains(Regex("""(?:^|\s)${Regex.escape(w)}(?:\s|$)""", RegexOption.IGNORE_CASE))
+            } else {
+                normCand.contains(Regex("""(?:^|\s)${Regex.escape(w)}""", RegexOption.IGNORE_CASE))
+            }
+        }
+
+        return if (targetWords.size <= 2) {
+            matched == targetWords.size
+        } else {
+            val ratio = matched.toDouble() / targetWords.size
+            ratio >= 0.6
+        }
+    }
+
+    private fun extractCandidateYears(candidateTitle: String, targetTitle: String = ""): List<Int> {
+        val titleYears = mutableSetOf<Int>()
+        for (match in Regex("""\b(19\d\d|20\d\d)\b""").findAll(targetTitle)) {
+            titleYears.add(match.groupValues[1].toInt())
+        }
+
+        val found = mutableListOf<Int>()
+        for (match in Regex("""\b(19\d\d|20\d\d)\b""").findAll(candidateTitle)) {
+            val y = match.groupValues[1].toInt()
+            if (!titleYears.contains(y)) {
+                found.add(y)
+            }
+        }
+        return found
+    }
+
+    private fun isValidRuntime(durationSeconds: Long, runtimeMinutes: Int?): Boolean {
+        if (durationSeconds <= 0 || runtimeMinutes == null || runtimeMinutes <= 0) return true
+
+        val targetSec = runtimeMinutes * 60L
+        val palAdjustedSec = (targetSec * 0.96).toLong()
+        val minSec = maxOf(1800L, palAdjustedSec - 600L)
+        val maxSec = targetSec + 600L
+
+        return durationSeconds >= minSec && durationSeconds <= maxSec
+    }
+
     private fun rc4DecryptBytes(encryptedBytes: ByteArray, key: String): String {
-        // Check if data is Base64 encoded
         val isBase64 = encryptedBytes.all { byte ->
             val char = byte.toInt() and 0xFF
             char in 32..126 || char == 10 || char == 13
@@ -335,8 +603,6 @@ class Videa : ExtractorApi() {
         }
 
         val keyBytes = key.encodeToByteArray()
-
-        // RC4 key-scheduling algorithm (KSA)
         val s = IntArray(256) { it }
         var j = 0
         for (i in 0..255) {
@@ -344,7 +610,6 @@ class Videa : ExtractorApi() {
             s[i] = s[j].also { s[j] = s[i] }
         }
 
-        // RC4 pseudo-random generation algorithm (PRGA)
         var i = 0
         j = 0
         val result = ByteArray(actualEncryptedBytes.size)

@@ -21,8 +21,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.text.Normalizer
-import java.util.concurrent.ConcurrentHashMap
 
 data class VideaVideoData(
     val videoTitle: String,
@@ -108,20 +106,6 @@ class Videa : ExtractorApi() {
 
     private val denial = Regex("""=\s*["']noembed["']""", RegexOption.IGNORE_CASE)
     private val watchPage = Regex("""https://(?:www\.)?videa\.hu/videok/[^\s<>"'\\]+""")
-    private val junkTitleRegex = Regex(
-        """(filmzene|zene|soundtrack|ost|paródia|parodia|főcímdal|focimdal|trailer|előzetes|
-            |elozetes|párbaj|parbaj|interjú|interju|dán állami|nagydíj|nagydij|időmérő|idomero|
-            |szabadedzés|szabadedzes|futam|sprintkvalifikáció|boxutca|forma-?1|formula-?1|gameplay|
-            |végigjátszás|vegigjatszas|összefoglaló|osszefoglalo)""".trimMargin(), RegexOption.IGNORE_CASE
-    )
-
-    companion object {
-        private val streamCache = ConcurrentHashMap<String, Pair<Long, VideaVideoData?>>()
-        private const val CACHE_TTL_MS = 15 * 60 * 1000L // 15 minutes
-        private const val MAX_CACHE_SIZE = 80
-        private val inflightRequests = ConcurrentHashMap<String, CompletableDeferred<VideaVideoData?>>()
-    }
-
     override suspend fun getUrl(
         url: String,
         referer: String?,
@@ -484,106 +468,15 @@ class Videa : ExtractorApi() {
         return null
     }
 
-    private fun normalizeString(s: String): String {
-        return Normalizer.normalize(s, Normalizer.Form.NFD)
-            .replace(Regex("""[\u0300-\u036f]"""), "")
-            .lowercase()
-            .replace(Regex("""[^a-z0-9\s]"""), " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-    }
+    private fun isTitleMatch(
+        targetTitle: String?,
+        candidateTitle: String?,
+        targetYear: String? = null,
+        isSeries: Boolean = false
+    ): Boolean = VideaMetadataValidation.isTitleMatch(targetTitle, candidateTitle, targetYear, isSeries)
 
-    private fun isTitleMatch(targetTitle: String?, candidateTitle: String?, targetYear: String? = null, isSeries: Boolean = false): Boolean {
-        if (targetTitle.isNullOrEmpty() || candidateTitle.isNullOrEmpty()) return false
-        if (junkTitleRegex.containsMatchIn(candidateTitle)) return false
-
-        var cleanTarget = targetTitle.replace(Regex("""\s*[-–:]\s*(a film|the movie|film|sorozat)\s*$""", RegexOption.IGNORE_CASE), "").trim()
-        if (cleanTarget.isEmpty()) cleanTarget = targetTitle
-
-        val normTarget = normalizeString(cleanTarget)
-        val normCand = normalizeString(candidateTitle)
-
-        if (!isSeries) {
-            val targetHasNumber = normTarget.contains(Regex("""\b([2-9]|ii|iii|iv|v|vi)\b""", RegexOption.IGNORE_CASE))
-            val candHasNumber = normCand.contains(Regex("""\b([2-9]|ii|iii|iv|v|vi)\b""", RegexOption.IGNORE_CASE))
-            if (!targetHasNumber && candHasNumber) return false
-
-            if (targetYear != null) {
-                val tYear = targetYear.toIntOrNull()
-                if (tYear != null) {
-                    val candYears = extractCandidateYears(normCand, normTarget)
-                    if (candYears.isNotEmpty() && !candYears.any { Math.abs(it - tYear) <= 1 }) {
-                        return false
-                    }
-                }
-            }
-
-            if (normTarget.length <= 3) {
-                if (!normCand.contains(Regex("""\b${Regex.escape(normTarget)}\b""", RegexOption.IGNORE_CASE))) return false
-                val hasMovieCue = normCand.contains(Regex("""\b(film|teljes|mozi|szinkron|szinkronos|magyarul|felirat|feliratos|hd|1080p|720p)\b""", RegexOption.IGNORE_CASE))
-                val hasExactYear = targetYear != null && normCand.contains(targetYear)
-                return hasMovieCue || hasExactYear || normCand == normTarget
-            }
-        }
-
-        val stopWords = setOf("egy", "nem", "mint", "hogy", "the", "and", "film", "teljes", "magyarul", "online", "szinkronos")
-        val targetWords = normTarget.split(" ").filter { it.length >= 2 && it !in stopWords }
-
-        if (targetWords.isEmpty()) {
-            val rawWords = normTarget.split(" ").filter { it.length >= 2 }
-            return if (rawWords.isEmpty()) {
-                normCand.contains(Regex("""\b${Regex.escape(normTarget)}\b""", RegexOption.IGNORE_CASE))
-            } else {
-                rawWords.all { w -> normCand.contains(Regex("""\b${Regex.escape(w)}\b""", RegexOption.IGNORE_CASE)) }
-            }
-        }
-
-        if (targetWords.size == 1 && targetWords[0].length <= 3) {
-            return normCand.contains(Regex("""\b${Regex.escape(targetWords[0])}\b""", RegexOption.IGNORE_CASE))
-        }
-
-        val matched = targetWords.count { w ->
-            if (w.length <= 3) {
-                normCand.contains(Regex("""(?:^|\s)${Regex.escape(w)}(?:\s|$)""", RegexOption.IGNORE_CASE))
-            } else {
-                normCand.contains(Regex("""(?:^|\s)${Regex.escape(w)}""", RegexOption.IGNORE_CASE))
-            }
-        }
-
-        return if (targetWords.size <= 2) {
-            matched == targetWords.size
-        } else {
-            val ratio = matched.toDouble() / targetWords.size
-            ratio >= 0.6
-        }
-    }
-
-    private fun extractCandidateYears(candidateTitle: String, targetTitle: String = ""): List<Int> {
-        val titleYears = mutableSetOf<Int>()
-        for (match in Regex("""\b(19\d\d|20\d\d)\b""").findAll(targetTitle)) {
-            titleYears.add(match.groupValues[1].toInt())
-        }
-
-        val found = mutableListOf<Int>()
-        for (match in Regex("""\b(19\d\d|20\d\d)\b""").findAll(candidateTitle)) {
-            val y = match.groupValues[1].toInt()
-            if (!titleYears.contains(y)) {
-                found.add(y)
-            }
-        }
-        return found
-    }
-
-    private fun isValidRuntime(durationSeconds: Long, runtimeMinutes: Int?): Boolean {
-        if (durationSeconds <= 0 || runtimeMinutes == null || runtimeMinutes <= 0) return true
-
-        val targetSec = runtimeMinutes * 60L
-        val palAdjustedSec = (targetSec * 0.96).toLong()
-        val minSec = maxOf(1800L, palAdjustedSec - 600L)
-        val maxSec = targetSec + 600L
-
-        return durationSeconds >= minSec && durationSeconds <= maxSec
-    }
+    private fun isValidRuntime(durationSeconds: Long, runtimeMinutes: Int?): Boolean =
+        VideaMetadataValidation.isValidRuntime(durationSeconds, runtimeMinutes)
 
     private fun rc4DecryptBytes(encryptedBytes: ByteArray, key: String): String {
         val isBase64 = encryptedBytes.all { byte ->

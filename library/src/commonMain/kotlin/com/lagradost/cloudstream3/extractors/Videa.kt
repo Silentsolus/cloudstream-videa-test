@@ -397,7 +397,7 @@ class Videa : ExtractorApi() {
             val watchPageUrl = deniedErrors.firstNotNullOfOrNull { error ->
                 listOf(error.text(), error.attr("href"), error.attr("url")) +
                         error.getElementsByTag("a").map { it.attr("href") }
-            }.firstOrNull { url ->
+            }?.firstOrNull { url ->
                 watchPage.matches(url.trim()) && url.none { ch -> ch < ' ' || ch == '\u007f' }
             }
             

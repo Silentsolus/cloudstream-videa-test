@@ -321,6 +321,45 @@ class Videa : ExtractorApi() {
         }
     }
 
+    /**
+     * Extract F-code from watch page HTML
+     */
+    private suspend fun extractFCodeFromWatchPage(watchPageUrl: String): String? {
+        return try {
+            val response = withTimeoutOrNull(6000L) {
+                app.get(watchPageUrl)
+            } ?: return null
+
+            if (response.code !in 200..299) return null
+
+            val html = response.text
+            
+            // Try to extract F-code from common patterns in watch page
+            // Pattern 1: f parameter in iframe src
+            val iframeMatch = """<iframe[^>]*src="([^"]*[?&]f=([^&"]+))""".toRegex().find(html)
+            if (iframeMatch != null) {
+                return iframeMatch.groupValues[2]
+            }
+            
+            // Pattern 2: f parameter in player URL
+            val playerUrlMatch = """player\?[^"]*f=([^&"]+)""".toRegex().find(html)
+            if (playerUrlMatch != null) {
+                return playerUrlMatch.groupValues[1]
+            }
+            
+            // Pattern 3: f code in script data or JSON
+            val scriptMatch = """["\']f["\']\s*:\s*["\'"]?([a-zA-Z0-9]+)["\'"]?""".toRegex().find(html)
+            if (scriptMatch != null) {
+                return scriptMatch.groupValues[1]
+            }
+            
+            null
+        } catch (e: Exception) {
+            Log.i(name, "Failed to extract F-code from watch page: ${e.message}")
+            null
+        }
+    }
+
     private suspend fun parseVideoSources(xml: String, callback: (ExtractorLink) -> Unit) {
         if (!xml.trimStart().startsWith("<") ||
             xml.contains('\uFFFD') ||
@@ -346,29 +385,35 @@ class Videa : ExtractorApi() {
             Log.i(name, "Embedding restricted")
             offerOfficialWatchPage(deniedErrors)
             
-            // Extract F-code from error attributes and try F-helper as fallback
-            val fcode = deniedErrors.firstNotNullOfOrNull { error ->
-                error.attr("fcode").takeIf { it.isNotEmpty() } 
-                    ?: error.attr("f").takeIf { it.isNotEmpty() }
+            // Attempt F-helper fallback: extract watch page URL, fetch it, extract F-code, resolve
+            val watchPageUrl = deniedErrors.firstNotNullOfOrNull { error ->
+                listOf(error.text(), error.attr("href"), error.attr("url")) +
+                        error.getElementsByTag("a").map { it.attr("href") }
+            }.firstOrNull { url ->
+                watchPage.matches(url.trim()) && url.none { ch -> ch < ' ' || ch == '\u007f' }
             }
             
-            if (!fcode.isNullOrEmpty()) {
-                Log.i(name, "Attempting to resolve with F-helper")
+            if (!watchPageUrl.isNullOrEmpty()) {
+                Log.i(name, "Attempting to extract F-code from watch page")
                 try {
-                    val videoData = extractVideaFCodeStreams(fcode)
-                    if (videoData != null) {
-                        Log.i(name, "F-helper resolved ${videoData.sources.size} sources")
-                        for (source in videoData.sources) {
-                            callback(
-                                newExtractorLink(
-                                    name, "${source.name} - $name", source.url, ExtractorLinkType.VIDEO
-                                ) {
-                                    this.quality = source.height
-                                    this.referer = mainUrl
-                                }
-                            )
+                    val fcode = extractFCodeFromWatchPage(watchPageUrl)
+                    if (!fcode.isNullOrEmpty()) {
+                        Log.i(name, "Extracted F-code, attempting resolution")
+                        val videoData = extractVideaFCodeStreams(fcode)
+                        if (videoData != null) {
+                            Log.i(name, "F-helper resolved ${videoData.sources.size} sources")
+                            for (source in videoData.sources) {
+                                callback(
+                                    newExtractorLink(
+                                        name, "${source.name} - $name", source.url, ExtractorLinkType.VIDEO
+                                    ) {
+                                        this.quality = source.height
+                                        this.referer = mainUrl
+                                    }
+                                )
+                            }
+                            return
                         }
-                        return
                     }
                 } catch (e: Exception) {
                     Log.i(name, "F-helper resolution failed: ${e.message}")
